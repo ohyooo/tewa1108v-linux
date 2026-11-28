@@ -1,9 +1,7 @@
 """Trace OEM v300 PIE init direct MMIO writes into modeled RAM; no hardware access."""
 import argparse
-import hashlib
 import json
 import struct
-from collections import Counter
 from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
@@ -12,12 +10,11 @@ from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0
 from unicorn.arm_const import UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_SP
 
 
-def trace(path):
+def load_module(path):
     uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
     uc.mem_map(0x100000, 0x400000)
     uc.mem_map(0x800000, 0x100000)
-    sections, imports, calls, writes, tables = {}, {}, Counter(), [], []
-    registers = {}
+    sections, imports = {}, {}
     with path.open('rb') as stream:
         elf = ELFFile(stream)
         symtab = elf.get_section_by_name('.symtab')
@@ -64,7 +61,17 @@ def trace(path):
                 else:
                     raise ValueError(f'Unsupported relocation {kind}')
                 uc.mem_write(address, struct.pack('<I', value & 0xffffffff))
-        entry = symbol_address(next(s for s in symtab.get_symbol_by_name('hi_pie_reg_init') if s['st_value'] == 0x25c8))
+        symbols = {
+            (symbol.name, symbol['st_value']): symbol_address(symbol)
+            for symbol in symtab.iter_symbols()
+            if symbol['st_shndx'] in sections
+        }
+    return uc, symbols, imports
+
+
+def trace(path):
+    uc, symbols, imports = load_module(path)
+    entry = symbols['hi_pie_reg_init', 0x25c8]
 
     imported_addresses = {address: name for name, address in imports.items()}
     sentinel, base = 0x4ff000, 0xa00000
@@ -97,7 +104,6 @@ def trace(path):
     assert uc.reg_read(UC_ARM_REG_PC) == sentinel
     assert [w for w in writes if w[0] == 0x3408] == [[0x3408, 4, 1]]
     return {'scope': 'OFFLINE_OEM_V300_MMIO_MODEL_NOT_BOARD_EVIDENCE',
-            'module_sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
             'entry': 'hi_pie_reg_init @0x25c8', 'models': 'zero initial MMIO; memory barriers and dfx registration stubbed; r2=4',
             'writes': writes, 'large_buffer_init': 1,
             'qualification': 'Does not qualify RX buffer bounds or semantics of bit0; actual candidate uses 15360-byte DMA allocations and matching length limit before enabling RX'}
