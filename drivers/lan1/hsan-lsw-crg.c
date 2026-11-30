@@ -11,6 +11,27 @@
 #include <linux/reset-controller.h>
 #include <linux/spinlock.h>
 
+#define HSAN_CRG_RESET_CELLS	2
+
+/* Domain indices are also the fixed reset-provider phandle order. */
+enum hsan_crg_domain {
+	HSAN_CRG_DOMAIN_PERI,
+	HSAN_CRG_DOMAIN_LSW,
+	HSAN_CRG_NR_DOMAINS,
+};
+
+struct hsan_crg_domain_desc {
+	const char *name;
+	resource_size_t start;
+	u32 bytes;
+	u32 bank;
+};
+
+static const struct hsan_crg_domain_desc hsan_crg_domains[HSAN_CRG_NR_DOMAINS] = {
+	[HSAN_CRG_DOMAIN_PERI] = { "peri", 0x10108000, 0x1000, 0 },
+	[HSAN_CRG_DOMAIN_LSW] = { "lsw", 0x14980000, 0x100, 2 },
+};
+
 struct hsan_crg_reset {
 	struct reset_controller_dev rcdev;
 	void __iomem *base;
@@ -22,7 +43,7 @@ struct hsan_crg {
 	void __iomem *lsw;
 	void __iomem *peri;
 	spinlock_t lock;
-	struct hsan_crg_reset resets[2];
+	struct hsan_crg_reset resets[HSAN_CRG_NR_DOMAINS];
 };
 
 static ssize_t register_status_show(struct device *dev,
@@ -42,14 +63,20 @@ static struct attribute *hsan_crg_attrs[] = {
 };
 ATTRIBUTE_GROUPS(hsan_crg);
 
+static bool hsan_crg_reset_request_valid(u32 bytes, int cells, u32 offset,
+					 u32 bit)
+{
+	return cells == HSAN_CRG_RESET_CELLS && bit <= 31 &&
+	       IS_ALIGNED(offset, 4) && offset <= bytes - sizeof(u32);
+}
+
 static int hsan_crg_xlate(struct reset_controller_dev *rcdev,
 			const struct of_phandle_args *spec)
 {
 	struct hsan_crg_reset *rst = container_of(rcdev, typeof(*rst), rcdev);
 	u32 offset = spec->args[0], bit = spec->args[1];
 
-	if (spec->args_count != 2 || bit > 31 || !IS_ALIGNED(offset, 4) ||
-	    offset > rst->bytes - sizeof(u32))
+	if (!hsan_crg_reset_request_valid(rst->bytes, spec->args_count, offset, bit))
 		return -EINVAL;
 	return (offset << 8) | bit;
 }
@@ -146,22 +173,30 @@ static int hsan_crg_add_gate(struct device *dev, struct hsan_crg *crg,
 	return devm_add_action_or_reset(dev, hsan_crg_delete_clock, node);
 }
 
+static bool hsan_crg_resource_matches(struct platform_device *pdev,
+				      const struct hsan_crg_domain_desc *desc)
+{
+	const struct resource *res;
+
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, desc->name);
+	return res && res->start == desc->start &&
+	       resource_size(res) == desc->bytes;
+}
+
 static int hsan_crg_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct device_node *node;
 	struct hsan_crg *crg;
-	struct resource *res;
 	u32 bank, hwver;
 	int i, ret;
 
 	if (of_property_read_u32(dev->of_node, "hwver", &hwver) || hwver != 1)
 		return -EINVAL;
-	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "lsw");
-	if (!res || res->start != 0x14980000 || resource_size(res) != 0x100)
+	/* Validate and map LSW first; reset providers still register peri first. */
+	if (!hsan_crg_resource_matches(pdev, &hsan_crg_domains[HSAN_CRG_DOMAIN_LSW]))
 		return -EINVAL;
-	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "peri");
-	if (!res || res->start != 0x10108000 || resource_size(res) != 0x1000)
+	if (!hsan_crg_resource_matches(pdev, &hsan_crg_domains[HSAN_CRG_DOMAIN_PERI]))
 		return -EINVAL;
 	crg = devm_kzalloc(dev, sizeof(*crg), GFP_KERNEL);
 	if (!crg)
@@ -174,6 +209,7 @@ static int hsan_crg_probe(struct platform_device *pdev)
 	if (IS_ERR(crg->peri))
 		return PTR_ERR(crg->peri);
 	for (i = 0; i < ARRAY_SIZE(crg->resets); i++) {
+		const struct hsan_crg_domain_desc *desc = &hsan_crg_domains[i];
 		struct hsan_crg_reset *rst = &crg->resets[i];
 
 		node = of_parse_phandle(dev->of_node, "hsan,reset-providers", i);
@@ -183,16 +219,16 @@ static int hsan_crg_probe(struct platform_device *pdev)
 		if (ret)
 			return ret;
 		if (of_property_read_u32(node, "value", &bank) ||
-		    bank != (i ? 2 : 0))
+		    bank != desc->bank)
 			return -EINVAL;
-		rst->base = i ? crg->lsw : crg->peri;
-		rst->bytes = i ? 0x100 : 0x1000;
+		rst->base = i == HSAN_CRG_DOMAIN_LSW ? crg->lsw : crg->peri;
+		rst->bytes = desc->bytes;
 		rst->lock = &crg->lock;
 		rst->rcdev.owner = THIS_MODULE;
 		rst->rcdev.dev = dev;
 		rst->rcdev.of_node = node;
 		rst->rcdev.ops = &hsan_crg_reset_ops;
-		rst->rcdev.of_reset_n_cells = 2;
+		rst->rcdev.of_reset_n_cells = HSAN_CRG_RESET_CELLS;
 		rst->rcdev.of_xlate = hsan_crg_xlate;
 		rst->rcdev.nr_resets = rst->bytes << 8;
 		ret = devm_reset_controller_register(dev, &rst->rcdev);

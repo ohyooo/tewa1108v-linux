@@ -47,58 +47,84 @@ static int hsan_mdio_wait_idle(struct hsan_mdio *priv)
 				 HSAN_MDIO_TIMEOUT_US);
 }
 
-/* Pure local C22 value construction. The caller retains all bus ordering. */
-static int hsan_mdio_c22_command_value(int phy_id, int regnum, u16 data,
-                                        bool write, u32 *command)
+struct hsan_mdio_c22_xfer {
+	int phy_id;
+	int regnum;
+	bool write;
+	u32 command;
+};
+
+/* Decode a PHYLIB C22 request without touching the bus. */
+static int hsan_mdio_c22_decode(int phy_id, int regnum, u16 data, bool write,
+			       struct hsan_mdio_c22_xfer *xfer)
 {
 	if ((unsigned int)phy_id > 31 || (unsigned int)regnum > 31)
 		return -EINVAL;
 
+	xfer->phy_id = phy_id;
+	xfer->regnum = regnum;
+	xfer->write = write;
 	/* OEM C22 read/write helpers use distinct opcodes. Read ignores data. */
-	*command = (write ? HSAN_MDIO_C22_WRITE : HSAN_MDIO_C22_READ) |
-		   ((u32)regnum << 24) | ((u32)phy_id << 16) |
-		   (write ? data : 0);
+	xfer->command = (write ? HSAN_MDIO_C22_WRITE : HSAN_MDIO_C22_READ) |
+			((u32)regnum << 24) | ((u32)phy_id << 16) |
+			(write ? data : 0);
 	return 0;
 }
 
-static int hsan_mdio_command(struct mii_bus *bus, int phy_id, int regnum,
-			     u16 data, bool write)
+/*
+ * Acknowledge exactly the observed STATUS. The caller decides what a
+ * still-set FINISHED bit means at its transaction stage.
+ */
+static u32 hsan_mdio_ack_status(struct hsan_mdio *priv, u32 status)
 {
-	struct hsan_mdio *priv = bus->priv;
-	u32 status, command;
-	int ret;
+	writel(status, priv->base + HSAN_MDIO_STATUS);
+	/* Flush the posted acknowledge before touching another register. */
+	return readl(priv->base + HSAN_MDIO_STATUS);
+}
 
-	ret = hsan_mdio_c22_command_value(phy_id, regnum, data, write, &command);
-	if (ret)
-		return ret;
+static int hsan_mdio_c22_prepare(struct mii_bus *bus, struct hsan_mdio *priv,
+				const struct hsan_mdio_c22_xfer *xfer)
+{
+	u32 status;
+	int ret;
 
 	ret = hsan_mdio_wait_idle(priv);
 	if (ret) {
 		dev_warn_ratelimited(bus->parent,
 			"MDIO C22 pre-command busy timeout: phy=%d reg=%d error=%d\n",
-			phy_id, regnum, ret);
+			xfer->phy_id, xfer->regnum, ret);
 		return ret;
 	}
 
-	/* OEM STATUS is write-one-to-ack. Clear a previous completed
-	 * transaction BEFORE submitting a new one; otherwise stale status
-	 * could make the next read return the last command's data.
+	/*
+	 * OEM STATUS is write-one-to-ack. Clear a previous completed
+	 * transaction before submitting a new one.
 	 */
 	status = readl(priv->base + HSAN_MDIO_STATUS);
 	if (status & HSAN_MDIO_FINISHED) {
-        writel(status, priv->base + HSAN_MDIO_STATUS);
-		/* A posted acknowledge must reach the bus before CMD. */
-		status = readl(priv->base + HSAN_MDIO_STATUS);
+		status = hsan_mdio_ack_status(priv, status);
 		if (status & HSAN_MDIO_FINISHED) {
 			dev_warn_ratelimited(bus->parent,
 				"MDIO C22 stale completion status did not clear: %#x\n", status);
 			return -EBUSY;
 		}
 	}
+	return 0;
+}
 
+static void hsan_mdio_c22_submit(struct hsan_mdio *priv,
+				const struct hsan_mdio_c22_xfer *xfer)
+{
 	/* OEM C22 helpers always select mode zero before command. */
 	writel(0, priv->base + HSAN_MDIO_MODE);
-	writel(command, priv->base + HSAN_MDIO_COMMAND);
+	writel(xfer->command, priv->base + HSAN_MDIO_COMMAND);
+}
+
+static int hsan_mdio_c22_complete(struct mii_bus *bus, struct hsan_mdio *priv,
+				 const struct hsan_mdio_c22_xfer *xfer)
+{
+	u32 status;
+	int ret;
 
 	ret = readl_poll_timeout(priv->base + HSAN_MDIO_STATUS, status,
 				 status & HSAN_MDIO_FINISHED, 1,
@@ -106,32 +132,53 @@ static int hsan_mdio_command(struct mii_bus *bus, int phy_id, int regnum,
 	if (ret) {
 		dev_warn_ratelimited(bus->parent,
 			"MDIO C22 completion timeout: phy=%d reg=%d write=%d status=%#x\n",
-			phy_id, regnum, write, status);
+			xfer->phy_id, xfer->regnum, xfer->write, status);
 		return ret;
 	}
 
-	/* OEM acknowledges by writing status back, never a blind all-ones. */
-    writel(status, priv->base + HSAN_MDIO_STATUS);
-    status = readl(priv->base + HSAN_MDIO_STATUS);
-    if (status & HSAN_MDIO_FINISHED) {
-        dev_warn_ratelimited(bus->parent,
-             "MDIO C22 completion ACK failed: phy=%d reg=%d status=%#x\n",
-             phy_id, regnum, status);
-        return -EUCLEAN;
-    }
-	/* Complete both read and write transactions only after idle;
-	 * a command-status bit alone does not prove the bus is free.
-	 */
+	status = hsan_mdio_ack_status(priv, status);
+	if (status & HSAN_MDIO_FINISHED) {
+		dev_warn_ratelimited(bus->parent,
+			"MDIO C22 completion ACK failed: phy=%d reg=%d status=%#x\n",
+			xfer->phy_id, xfer->regnum, status);
+		return -EUCLEAN;
+	}
+
+	/* A command-status bit alone does not prove the bus is free. */
 	ret = hsan_mdio_wait_idle(priv);
-	if (ret) {
+	if (ret)
 		dev_warn_ratelimited(bus->parent,
 			"MDIO C22 post-command busy timeout: phy=%d reg=%d error=%d\n",
-			phy_id, regnum, ret);
-		return ret;
-	}
+			xfer->phy_id, xfer->regnum, ret);
+	return ret;
+}
+
+static int hsan_mdio_c22_result(struct hsan_mdio *priv, bool write)
+{
 	if (write)
 		return 0;
 	return readl(priv->base + HSAN_MDIO_READ_DATA) & 0xffff;
+}
+
+/* PHYLIB owns bus serialization across all stages of each C22 callback. */
+static int hsan_mdio_command(struct mii_bus *bus, int phy_id, int regnum,
+			     u16 data, bool write)
+{
+	struct hsan_mdio *priv = bus->priv;
+	struct hsan_mdio_c22_xfer xfer;
+	int ret;
+
+	ret = hsan_mdio_c22_decode(phy_id, regnum, data, write, &xfer);
+	if (ret)
+		return ret;
+	ret = hsan_mdio_c22_prepare(bus, priv, &xfer);
+	if (ret)
+		return ret;
+	hsan_mdio_c22_submit(priv, &xfer);
+	ret = hsan_mdio_c22_complete(bus, priv, &xfer);
+	if (ret)
+		return ret;
+	return hsan_mdio_c22_result(priv, xfer.write);
 }
 
 static int hsan_mdio_read(struct mii_bus *bus, int phy_id, int regnum)

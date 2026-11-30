@@ -1429,13 +1429,34 @@ static bool hsan_pfe_gro_requested(const struct device_node *node)
            of_property_read_bool(node, "hsan,experimental-gro-auto-local-tcp");
 }
 
+#define HSAN_PFE_GRO_SHADOW_RECORD_BYTES 40U
+
+/* Serialize the CPU shadow record for table 0x105. The selector is 1 for
+ * the fixed flow and slot + 1 for the four already-bounded managed slots.
+ * The separate NAPT command work words are not part of this record.
+ */
+static void hsan_pfe_gro_v4_shadow_record(
+        const struct hsan_pfe_gro_v4_tuple *key, u8 selector,
+        u8 candidate[HSAN_PFE_GRO_SHADOW_RECORD_BYTES])
+{
+    memset(candidate, 0, HSAN_PFE_GRO_SHADOW_RECORD_BYTES);
+    put_unaligned_le32(key->daddr_host, candidate);
+    put_unaligned_le32(key->saddr_host, candidate + 4);
+    put_unaligned_le16(key->dport_host, candidate + 8);
+    put_unaligned_le16(key->sport_host, candidate + 10);
+    candidate[14] = 10U << 3;
+    candidate[15] = 6;
+    put_unaligned_le16(0x0401U, candidate + 20);
+    candidate[29] = (u8)(0x20U | ((unsigned int)selector << 1));
+}
+
 static int hsan_pfe_gro_flow(struct platform_device *pdev,
                             struct hsan_pfe_state *state, bool submit)
 {
     static const char prop[] = "hsan,experimental-gro-v4-tcp-flow";
     struct hsan_pfe_gro_v4_tuple key;
     u32 tuple[4], post_partition;
-    u8 candidate[40] = {0};
+    u8 candidate[HSAN_PFE_GRO_SHADOW_RECORD_BYTES];
     int ret;
     bool automatic = of_property_read_bool(pdev->dev.of_node,
                                "hsan,experimental-gro-auto-local-tcp");
@@ -1484,14 +1505,7 @@ static int hsan_pfe_gro_flow(struct platform_device *pdev,
         ret = hsan_lsw_shadow_table_reserve_range(&pdev->dev, 0x105, 0, 1);
         if (ret)
             return ret;
-        put_unaligned_le32(key.daddr_host, candidate);
-        put_unaligned_le32(key.saddr_host, candidate + 4);
-        put_unaligned_le16(key.dport_host, candidate + 8);
-        put_unaligned_le16(key.sport_host, candidate + 10);
-        candidate[14] = 10U << 3;
-        candidate[15] = 6;
-        put_unaligned_le16(0x0401U, candidate + 20);
-        candidate[29] = 0x22;
+        hsan_pfe_gro_v4_shadow_record(&key, 1, candidate);
         ret = hsan_lsw_shadow_table_write(&pdev->dev, 0x105, 0,
                                           candidate, sizeof(candidate));
         if (ret)
@@ -1547,7 +1561,7 @@ static int hsan_lsw_pfe_gro_auto_add_control_locked(unsigned int slot,
                              const struct hsan_pfe_gro_v4_tuple *key, u32 *id)
 {
     struct hsan_pfe_state *state;
-    u8 candidate[40] = { 0 };
+    u8 candidate[HSAN_PFE_GRO_SHADOW_RECORD_BYTES];
     int ret;
 
     if (slot >= 4 || !key || !id || !key->sport_host || !key->dport_host)
@@ -1570,14 +1584,7 @@ static int hsan_lsw_pfe_gro_auto_add_control_locked(unsigned int slot,
     ret = hsan_pfe_gro_v4_plan(key, 1, 1, slot + 1, state->gro_auto_words[slot]);
     if (ret)
         goto unlock_flow;
-    put_unaligned_le32(key->daddr_host, candidate);
-    put_unaligned_le32(key->saddr_host, candidate + 4);
-    put_unaligned_le16(key->dport_host, candidate + 8);
-    put_unaligned_le16(key->sport_host, candidate + 10);
-    candidate[14] = 10U << 3;
-    candidate[15] = 6;
-    put_unaligned_le16(0x0401U, candidate + 20);
-    candidate[29] = 0x20U | ((slot + 1) << 1);
+    hsan_pfe_gro_v4_shadow_record(key, (u8)(slot + 1U), candidate);
     ret = hsan_lsw_shadow_table_write(state->owner, 0x105, slot,
                                       candidate, sizeof(candidate));
     if (ret)
@@ -2083,13 +2090,22 @@ static int hsan_pfe_oem_napt_geometry(const u32 memory[2],
  * property => NO table registration; incomplete/invalid property => fail.
  * Dense tables retain a 256 KiB limit; NAPT uses sparse CPU-only shadows.
  */
-static int hsan_pfe_prepare_napt_shadows(struct platform_device *pdev,
-                                        struct hsan_pfe_state *state)
-{
-    struct device *dev = &pdev->dev;
+struct hsan_pfe_napt_shadow_plan {
     u32 rows[HSAN_PFE_NAPT_TABLE_COUNT];
-    u32 memory[2], primary = 0, secondary = 0;
-    bool observed_memory;
+    u32 primary_level;
+    u32 secondary_level;
+    u32 memory_bytes;
+    bool present;
+    bool geometry_verified;
+};
+
+/* Read the optional observations without registering anything or changing
+ * the PFE state. A present plan can still lack a qualified memory image.
+ */
+static int hsan_pfe_plan_napt_shadows(struct device *dev,
+                                      struct hsan_pfe_napt_shadow_plan *plan)
+{
+    u32 memory[2];
     unsigned int i;
     int ret, elems;
 
@@ -2101,17 +2117,16 @@ static int hsan_pfe_prepare_napt_shadows(struct platform_device *pdev,
     if (elems != HSAN_PFE_NAPT_TABLE_COUNT)
         return -EINVAL;
     ret = of_property_read_u32_array(dev->of_node,
-                    "hsan,observed-napt-table-rows", rows,
+                    "hsan,observed-napt-table-rows", plan->rows,
                     HSAN_PFE_NAPT_TABLE_COUNT);
     if (ret)
         return ret;
     for (i = 0; i < HSAN_PFE_NAPT_TABLE_COUNT; ++i) {
-        if (!rows[i] || rows[i] > SZ_1M)
+        if (!plan->rows[i] || plan->rows[i] > SZ_1M)
             return -ERANGE;
     }
-    observed_memory = !!of_find_property(dev->of_node,
-                "hsan,observed-napt-runtime-memory", NULL);
-    if (observed_memory) {
+    if (of_find_property(dev->of_node,
+                "hsan,observed-napt-runtime-memory", NULL)) {
         if (of_property_count_u32_elems(dev->of_node,
                 "hsan,observed-napt-runtime-memory") != 2)
             return -EINVAL;
@@ -2119,30 +2134,54 @@ static int hsan_pfe_prepare_napt_shadows(struct platform_device *pdev,
                 "hsan,observed-napt-runtime-memory", memory, 2);
         if (ret)
             return ret;
-        ret = hsan_pfe_oem_napt_geometry(memory, rows[0], rows[1],
-                                         &primary, &secondary);
+        ret = hsan_pfe_oem_napt_geometry(memory, plan->rows[0], plan->rows[1],
+                                         &plan->primary_level,
+                                         &plan->secondary_level);
         if (ret) {
             dev_err(dev, "OEM NAPT expected row geometry mismatch: rows=%u/%u memory=%u ret=%d\n",
-                    rows[0], rows[1], memory[1], ret);
+                    plan->rows[0], plan->rows[1], memory[1], ret);
             return ret;
         }
+        plan->geometry_verified = true;
+        plan->memory_bytes = memory[1];
+    }
+    plan->present = true;
+    return 0;
+}
+
+static int hsan_pfe_prepare_napt_shadows(struct platform_device *pdev,
+                                        struct hsan_pfe_state *state)
+{
+    struct device *dev = &pdev->dev;
+    struct hsan_pfe_napt_shadow_plan plan = {0};
+    unsigned int i;
+    int ret;
+
+    ret = hsan_pfe_plan_napt_shadows(dev, &plan);
+    if (ret || !plan.present)
+        return ret;
+
+    /* Preserve observation even if a later create fails; only a successful
+     * create records software ownership of that specific table.
+     */
+    if (plan.geometry_verified) {
         state->napt_oem_geometry_verified = true;
-        state->napt_primary_level = primary;
-        state->napt_secondary_level = secondary;
-        state->napt_observed_memory_bytes = memory[1];
+        state->napt_primary_level = plan.primary_level;
+        state->napt_secondary_level = plan.secondary_level;
+        state->napt_observed_memory_bytes = plan.memory_bytes;
     }
     for (i = 0; i < HSAN_PFE_NAPT_TABLE_COUNT; ++i) {
         ret = hsan_lsw_shadow_table_create_sparse(dev,
                    hsan_pfe_napt_tables[i].id,
-                   hsan_pfe_napt_tables[i].shadow_name, rows[i],
+                   hsan_pfe_napt_tables[i].shadow_name, plan.rows[i],
                    hsan_pfe_napt_tables[i].bytes_per_entry, 0);
         if (ret)
             return ret; /* rollback will delete any earlier table */
         state->napt_shadow_registered[i] = true;
-        state->napt_observed_rows[i] = rows[i];
+        state->napt_observed_rows[i] = plan.rows[i];
     }
     dev_info(dev, "OEM NAPT IPv4=%u IPv6=%u logical rows (lazy software shadow), geometry=%d levels=%u/%u; no HW forwarding\n",
-             rows[0], rows[1], state->napt_oem_geometry_verified,
+             plan.rows[0], plan.rows[1], state->napt_oem_geometry_verified,
              state->napt_primary_level, state->napt_secondary_level);
     return 0;
 }
@@ -2709,13 +2748,13 @@ static void hsan_pfe_release_ifc_shadow(struct platform_device *pdev,
         if (state->hit_counter_reserved) {
             ret = hsan_lsw_shadow_table_release_range(&pdev->dev, 0x100, 0, 1);
             if (ret)
-                dev_warn(&pdev->dev, "Counter shadow release failed: %d\n", ret);
+                dev_warn(&pdev->dev, "Counter shadow release failed: %d (CPU shadow reservation release, table=0x100 slot=0)\n", ret);
             else
                 state->hit_counter_reserved = false;
         }
         ret = hsan_lsw_shadow_table_delete(&pdev->dev, 0x100);
         if (ret)
-            dev_warn(&pdev->dev, "Counter shadow delete failed: %d\n", ret);
+            dev_warn(&pdev->dev, "Counter shadow delete failed: %d (CPU shadow table unregister, table=0x100)\n", ret);
         else
             state->hit_counter_registered = false;
     }
@@ -2724,14 +2763,14 @@ static void hsan_pfe_release_ifc_shadow(struct platform_device *pdev,
         ret = hsan_lsw_shadow_table_release_range(&pdev->dev,
                 HSAN_PFE_IFC_TABLE_ID, state->ifc_lan1_qos_slot, 1);
         if (ret)
-            dev_warn(&pdev->dev, "IFC QoS shadow reservation release failed: %d\n", ret);
+            dev_warn(&pdev->dev, "IFC QoS shadow reservation release failed: %d (CPU shadow table=%#x slot=%u)\n", ret, HSAN_PFE_IFC_TABLE_ID, state->ifc_lan1_qos_slot);
         else
             state->ifc_lan1_qos_reserved = false;
     }
     ret = hsan_lsw_shadow_table_delete(&pdev->dev,
                                        HSAN_PFE_IFC_TABLE_ID);
     if (ret)
-        dev_warn(&pdev->dev, "IFC table shadow delete failed: %d\n", ret);
+        dev_warn(&pdev->dev, "IFC table shadow delete failed: %d (CPU shadow table unregister, table=%#x)\n", ret, HSAN_PFE_IFC_TABLE_ID);
     else
         state->ifc_shadow_registered = false;
 }

@@ -425,6 +425,16 @@ module_param_named(experimental_allow_lsw_writes,
 MODULE_PARM_DESC(experimental_allow_lsw_writes,
 	"Dangerous: allow write to manually registered LSW CSR banks (default off)");
 
+/* Check a complete range without adding to the byte offset.  Alignment
+ * and the applicable access policy belong to the callers.
+ */
+static bool hsan_lsw_range_fits(resource_size_t window_size, u32 offset,
+				size_t width)
+{
+	return width <= window_size &&
+	       (resource_size_t)offset <= window_size - width;
+}
+
 static int hsan_lsw_access_locked(u32 code, struct hsan_bank **bank_out,
 				   u32 *byte_offset)
 {
@@ -436,11 +446,61 @@ static int hsan_lsw_access_locked(u32 code, struct hsan_bank **bank_out,
 	/* The original checks only offset<len, permitting truncated 32-bit
 	 * accesses.  Fix: require alignment and the *entire word* to fit.
 	 */
-	if ((offset & 3) || b->bytes < sizeof(u32) ||
-	    (resource_size_t)offset > b->bytes - sizeof(u32))
+	if ((offset & 3) || !hsan_lsw_range_fits(b->bytes, offset, sizeof(u32)))
 		return -ERANGE;
 	*bank_out = b;
 	*byte_offset = offset;
+	return 0;
+}
+
+/* A plan is CPU metadata, not a reservation or an MMIO mapping. */
+struct hsan_lsw_bank_plan {
+	struct hsan_bank entry;
+	resource_size_t end;
+};
+
+static int hsan_lsw_bank_plan_init(struct hsan_lsw_bank_plan *plan,
+				  struct device *owner, void __iomem *regs,
+				  resource_size_t start, resource_size_t bytes)
+{
+	resource_size_t end;
+
+	if (!owner || !regs || bytes < 4 || bytes > 0x01000000U ||
+	    !IS_ALIGNED(start, 4) || !IS_ALIGNED(bytes, 4) ||
+	    check_add_overflow(start, bytes - 1, &end))
+		return -EINVAL;
+
+	plan->entry.owner = owner;
+	plan->entry.regs = regs;
+	plan->entry.start = start;
+	plan->entry.bytes = bytes;
+	plan->end = end;
+	return 0;
+}
+
+/* Called under the bank lock after the applicable transaction locks. */
+static int hsan_lsw_bank_commit_locked(u8 bank,
+				       const struct hsan_lsw_bank_plan *plan)
+{
+	struct hsan_bank *slot = &hsan_banks[bank];
+	unsigned int i;
+
+	if (slot->owner)
+		return -EBUSY;
+	/* Reject physical aliases across different logical banks and modules. */
+	for (i = 0; i < ARRAY_SIZE(hsan_banks); i++) {
+		struct hsan_bank *other = &hsan_banks[i];
+
+		if (!other->owner)
+			continue;
+		if (plan->entry.start <= other->start + other->bytes - 1 &&
+		    other->start <= plan->end)
+			return -EADDRINUSE;
+	}
+	slot->owner = plan->entry.owner;
+	slot->regs = plan->entry.regs;
+	slot->start = plan->entry.start;
+	slot->bytes = plan->entry.bytes;
 	return 0;
 }
 
@@ -448,16 +508,13 @@ int hsan_lsw_register_bank(struct device *owner, u8 bank,
 			  void __iomem *regs, resource_size_t start,
 			  resource_size_t bytes)
 {
-	struct hsan_bank *slot;
-	int ret = 0;
+	struct hsan_lsw_bank_plan plan;
 	unsigned long flags;
-	resource_size_t end;
-	unsigned int i;
+	int ret;
 
-	if (!owner || !regs || bytes < 4 || bytes > 0x01000000U ||
-	    !IS_ALIGNED(start, 4) || !IS_ALIGNED(bytes, 4) ||
-	    check_add_overflow(start, bytes - 1, &end))
-		return -EINVAL;
+	ret = hsan_lsw_bank_plan_init(&plan, owner, regs, start, bytes);
+	if (ret)
+		return ret;
 	if (hsan_lsw_fam_bank(bank))
 		mutex_lock(&hsan_lsw_fam_lock);
 	if (bank == 0x42)
@@ -467,28 +524,7 @@ int hsan_lsw_register_bank(struct device *owner, u8 bank,
 	if (hsan_lsw_mcc_bank(bank))
 		mutex_lock(&hsan_lsw_mcc_lock);
 	spin_lock_irqsave(&hsan_lsw_lock, flags);
-	slot = &hsan_banks[bank];
-	if (slot->owner) {
-		ret = -EBUSY;
-		goto out;
-	}
-	/* Reject physical aliases across different logical banks and modules. */
-	for (i = 0; i < ARRAY_SIZE(hsan_banks); i++) {
-		struct hsan_bank *other = &hsan_banks[i];
-
-		if (!other->owner)
-			continue;
-		if (start <= other->start + other->bytes - 1 &&
-		    other->start <= end) {
-			ret = -EADDRINUSE;
-			goto out;
-		}
-	}
-	slot->owner = owner;
-	slot->regs = regs;
-	slot->start = start;
-	slot->bytes = bytes;
-out:
+	ret = hsan_lsw_bank_commit_locked(bank, &plan);
 	spin_unlock_irqrestore(&hsan_lsw_lock, flags);
 	if (bank == 0x42)
 		mutex_unlock(&hsan_lsw_eqm_lock);
@@ -1674,15 +1710,15 @@ int hsan_lsw_check_span(u32 logical_address, u32 bytes, bool for_write)
 {
 	struct hsan_bank *bank;
 	unsigned long flags;
+	u64 last;
 	u32 offset;
 	int ret;
 
 	if (!bytes || !IS_ALIGNED(bytes, 4) ||
 	    !IS_ALIGNED(logical_address, 4))
 		return -EINVAL;
-	if (((u64)logical_address + bytes - 1) > U32_MAX ||
-	    (logical_address >> 24) !=
-	    (((u64)logical_address + bytes - 1) >> 24))
+	last = (u64)logical_address + bytes - 1;
+	if (last > U32_MAX || (logical_address >> 24) != (last >> 24))
 		return -ERANGE;
 	if (for_write && hsan_lsw_pub_private_span(logical_address, bytes))
 		return -EOPNOTSUPP;
@@ -1694,8 +1730,7 @@ int hsan_lsw_check_span(u32 logical_address, u32 bytes, bool for_write)
     } else {
         ret = hsan_lsw_access_locked(logical_address, &bank, &offset);
     }
-	if (!ret && (bank->bytes < bytes ||
-		     (resource_size_t)offset > bank->bytes - bytes))
+	if (!ret && !hsan_lsw_range_fits(bank->bytes, offset, bytes))
 		ret = -ERANGE;
 	spin_unlock_irqrestore(&hsan_lsw_lock, flags);
 	return ret;

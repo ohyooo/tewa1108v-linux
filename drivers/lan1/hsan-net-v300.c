@@ -11,6 +11,10 @@
  * qualified before enabling.  Without the FDT opt-in this module performs
  * no DMA or datapath register writes.  Never touch flash or optical lasers.
  */
+#ifdef HSAN_INTERNAL_TX_DRYRUN
+#include <linux/atomic.h>
+#endif
+#line 14
 #include <linux/bitops.h>
 #include <linux/delay.h>
 #include <linux/fs.h>
@@ -45,10 +49,12 @@
 #include "hsan-lsw-dp.h"
 #include "hsan-lsw-pfe.h"
 #include "hsan-pfe-gro-v4-plan.h"
+#include "hsan-gro-auto-ref.h"
 #include <net/inet_hashtables.h>
 #include <net/tcp.h>
 #include "hsan-gemac-lan1.h"
 #include "hsan-pie-rx-desc.h"
+#include "hsan-gro-segment-shape.h"
 #include "hsan-pie-rx-ledger.h"
 #include "hsan-dp-queue-diag.h"
 #include "hsan-dma-lifecycle.h"
@@ -109,6 +115,13 @@
  */
 static atomic_t hsan_pie_dma_lifetime_touched = ATOMIC_INIT(0);
 static atomic_t hsan_pie_boot_reset_attempted = ATOMIC_INIT(0);
+#ifdef HSAN_INTERNAL_TX_DRYRUN
+/* Module-instance-only diagnostic serials, not boot/scoped release evidence.
+ * Zero is unknown; exhaustion must never reuse an earlier serial.
+ */
+static atomic64_t hsan_pie_alloc_observation_last = ATOMIC64_INIT(0);
+#endif
+#line 112
 
 struct hsan_v300_tx {
 	void *buffer;
@@ -136,6 +149,33 @@ enum hsan_rx_wptr_cmp_state {
     HSAN_RX_WPTR_MATCHED,
     HSAN_RX_WPTR_MISMATCH,
 };
+#ifdef HSAN_RX_STOP_SW_DIAG
+/* Private, opt-in, CPU-only STOP diagnostic. Not a DMA ownership record. */
+enum hsan_rx_stop_sw_state {
+    HSAN_RX_STOP_SW_NONE,
+    HSAN_RX_STOP_SW_COLLECTING,
+    HSAN_RX_STOP_SW_UNAVAILABLE,
+    HSAN_RX_STOP_SW_CACHED,
+    HSAN_RX_STOP_SW_STALE,
+};
+
+struct hsan_rx_stop_sw_row {
+    u32 ring_count;
+    u32 backings_retained;
+    u16 cons, prod;
+};
+
+struct hsan_rx_stop_sw_diag {
+    u64 attempt;
+    u64 completed_sequence;
+    u32 configured_mask;
+    u32 sampled_mask;
+    enum hsan_rx_stop_sw_state state;
+    struct hsan_rx_stop_sw_row rows[HSAN_OEM_RX_CHANNELS];
+};
+
+#endif
+#line 139
 struct hsan_rx_stop_ledger_sample {
     u64 begin_ns, end_ns;
     u32 slots[HSAN_PIE_RX_SLOT_CLASS_COUNT];
@@ -191,10 +231,6 @@ enum hsan_net_open_stage {
     HSAN_NET_OPEN_ACTIVE,
 };
 
-enum hsan_gro_auto_phase {
-    HSAN_GRO_AUTO_EMPTY, HSAN_GRO_AUTO_CANDIDATE, HSAN_GRO_AUTO_PENDING,
-    HSAN_GRO_AUTO_ACTIVE, HSAN_GRO_AUTO_FAILED,
-};
 struct hsan_gro_auto_slot {
     struct sock *sk;
     struct hsan_pfe_gro_v4_tuple key;
@@ -246,7 +282,24 @@ struct hsan_v300 {
 	bool soft_paused;
 	bool hardware_quiesced;
     struct hsan_dma_lifecycle dma_lifecycle;
+#ifdef HSAN_RX_STOP_SW_DIAG
+    struct hsan_rx_stop_sw_diag rx_stop_sw_diag; /* protected by tx_lock */
+#endif
+#line 249
     u64 control_pause_generation;
+#ifdef HSAN_INTERNAL_TX_DRYRUN
+    u64 alloc_observation_serial; /* tx_lock; internal diagnostic only */
+#endif
+#ifdef HSAN_INTERNAL_TX_DRYRUN
+    struct {
+        u16 producer;
+        u16 intended_slot;
+        bool cpu_compare_match;
+    } internal_tx0_records[8];
+    u8 internal_tx0_used;
+    bool internal_tx0_lost;
+#endif
+#line 250
     bool control_paused;
     int control_last_errno;
 	unsigned long fault_flags;
@@ -1085,6 +1138,20 @@ static void hsan_rx_probe_fault_locked(struct hsan_v300_rx_queue *q,
     hsan_quarantine_datapath_locked(p, code, reason);
 }
 
+struct hsan_tx_completion_totals {
+    u64 packets, bytes;
+};
+
+/* Pure statistics for a slot already admitted and reclaimed by the caller. */
+static inline struct hsan_tx_completion_totals
+hsan_tx_completion_credit(u64 packets, u64 bytes, u16 payload_len)
+{
+    return (struct hsan_tx_completion_totals) {
+        .packets = packets + 1,
+        .bytes = bytes + payload_len,
+    };
+}
+
 /* OEM TX get_rptr returns UXTH of the hardware ring-SLOT index,
  * NOT a cumulative packet counter. Software tx_cons/tx_prod remain u16
  * cumulative accounting; completed descriptors are derived from the
@@ -1219,6 +1286,7 @@ static void hsan_tx_reclaim_locked(struct hsan_v300 *p)
         struct hsan_v300_tx *s = &p->tx[p->tx_cons & p->tx_mask];
         u16 now, current_pending, remaining;
         u16 current_completed;
+        struct hsan_tx_completion_totals totals;
 
         if (unlikely(hsan_lsw_fam_reclaim_begin(&pub))) {
             p->tx_errors++;
@@ -1256,8 +1324,10 @@ static void hsan_tx_reclaim_locked(struct hsan_v300 *p)
         }
         dma_unmap_single(p->dev, s->dma, s->len, DMA_TO_DEVICE);
         kfree(s->buffer);
-        p->tx_packets++;
-        p->tx_bytes += s->payload_len;
+        totals = hsan_tx_completion_credit(p->tx_packets, p->tx_bytes,
+                                           s->payload_len);
+        p->tx_packets = totals.packets;
+        p->tx_bytes = totals.bytes;
         s->buffer = NULL;
         s->dma = (dma_addr_t)0;
         s->len = 0;
@@ -1397,6 +1467,7 @@ static void hsan_gro_auto_work(struct work_struct *work)
         u32 id = U32_MAX, data = 0;
         int ret = 0;
         bool release = false;
+        enum hsan_gro_auto_ref_action ref_action;
 
         spin_lock_irqsave(&p->tx_lock, flags);
         if (p->gro_auto_stopping || p->gro_auto_fault) {
@@ -1429,7 +1500,7 @@ static void hsan_gro_auto_work(struct work_struct *work)
                 /* Native pfe get_age maps only codes3/4 to fresh
                  * This is flow freshness, never a DMA STOP observation
                  */
-                expired = !ret && (data & 7) != 3 && (data & 7) != 4;
+                expired = hsan_gro_auto_query_expired(ret, data);
             }
             if (!ret && expired) {
                 ret = hsan_lsw_pfe_gro_auto_remove(slot);
@@ -1444,21 +1515,25 @@ static void hsan_gro_auto_work(struct work_struct *work)
             release = true;
         }
         spin_lock_irqsave(&p->tx_lock, flags);
-        if (ret) {
+        ref_action = hsan_gro_auto_ref_result(ret, release);
+        switch (ref_action) {
+        case HSAN_GRO_AUTO_DROP_FAILED_REF:
             entry->state = HSAN_GRO_AUTO_FAILED;
             if (!p->gro_auto_fault)
                 p->gro_auto_fault = -ret;
             entry->sk = NULL;
-            release = true;
-        } else if (release) {
+            break;
+        case HSAN_GRO_AUTO_DROP_RETIRED_REF:
             entry->state = HSAN_GRO_AUTO_EMPTY;
             entry->sk = NULL;
             entry->id = U32_MAX;
-        } else {
+            break;
+        case HSAN_GRO_AUTO_KEEP_REF:
             occupied = true;
+            break;
         }
         spin_unlock_irqrestore(&p->tx_lock, flags);
-        if (release)
+        if (ref_action != HSAN_GRO_AUTO_KEEP_REF)
             sock_gen_put(sk);
     }
     spin_lock_irqsave(&p->tx_lock, flags);
@@ -1477,7 +1552,7 @@ static void hsan_gro_auto_observe(struct hsan_v300_rx_queue *q,
     struct sock *sk;
     unsigned long flags;
     unsigned int expected, length, slot;
-    int available = -1;
+    struct hsan_gro_observation_plan plan = { .action = HSAN_GRO_OBS_FULL };
     bool transferred = false;
 
     if (!p->gro_auto || q->channel >= HSAN_NET_RX_CHANNELS ||
@@ -1512,26 +1587,26 @@ static void hsan_gro_auto_observe(struct hsan_v300_rx_queue *q,
     if (p->gro_auto_stopping || p->gro_auto_fault)
         goto unlock;
     for (slot = 0; slot < 4; slot++) {
-        struct hsan_gro_auto_slot *entry = &p->gro_auto_slots[slot];
+        const struct hsan_gro_auto_slot *entry = &p->gro_auto_slots[slot];
+        bool same_tuple = entry->state &&
+            entry->key.saddr_host == key.saddr_host &&
+            entry->key.daddr_host == key.daddr_host &&
+            entry->key.sport_host == key.sport_host &&
+            entry->key.dport_host == key.dport_host;
 
-        if (!entry->state) {
-            if (available < 0)
-                available = slot;
-            continue;
-        }
-        if (entry->key.saddr_host != key.saddr_host ||
-            entry->key.daddr_host != key.daddr_host ||
-            entry->key.sport_host != key.sport_host ||
-            entry->key.dport_host != key.dport_host)
-            continue;
-        if (entry->state == HSAN_GRO_AUTO_CANDIDATE && ++entry->seen >= 5) {
-            entry->state = HSAN_GRO_AUTO_PENDING;
-            mod_delayed_work(system_wq, &p->gro_auto_work, 0);
-        }
-        goto unlock;
+        plan = hsan_gro_auto_plan_slot(plan, slot, entry->state,
+                                       same_tuple, entry->seen);
+        if (plan.action != HSAN_GRO_OBS_FULL &&
+            plan.action != HSAN_GRO_OBS_CLAIM)
+            break;
     }
-    if (available >= 0) {
-        struct hsan_gro_auto_slot *entry = &p->gro_auto_slots[available];
+
+    switch (plan.action) {
+    case HSAN_GRO_OBS_FULL:
+        p->gro_auto_full++;
+        break;
+    case HSAN_GRO_OBS_CLAIM: {
+        struct hsan_gro_auto_slot *entry = &p->gro_auto_slots[plan.slot];
 
         entry->key = key;
         entry->sk = sk;
@@ -1542,8 +1617,21 @@ static void hsan_gro_auto_observe(struct hsan_v300_rx_queue *q,
         entry->state = HSAN_GRO_AUTO_CANDIDATE;
         transferred = true;
         queue_delayed_work(system_wq, &p->gro_auto_work, HZ);
-    } else {
-        p->gro_auto_full++;
+        break;
+    }
+    case HSAN_GRO_OBS_MATCH:
+        break;
+    case HSAN_GRO_OBS_SEEN:
+        p->gro_auto_slots[plan.slot].seen = plan.seen;
+        break;
+    case HSAN_GRO_OBS_PROMOTE: {
+        struct hsan_gro_auto_slot *entry = &p->gro_auto_slots[plan.slot];
+
+        entry->seen = plan.seen;
+        entry->state = HSAN_GRO_AUTO_PENDING;
+        mod_delayed_work(system_wq, &p->gro_auto_work, 0);
+        break;
+    }
     }
 unlock:
     spin_unlock_irqrestore(&p->tx_lock, flags);
@@ -1618,10 +1706,8 @@ static struct sk_buff *hsan_gro_join_frame(struct hsan_v300_rx_queue *q,
         metadata.subport || metadata.vendor_aux)
         goto invalid;
     remaining = q->rx_assembly_expected - q->rx_assembly->len;
-    if (!skb->len || skb->len > remaining ||
-        (!metadata.frame_end &&
-         (skb->len != q->buffer_size || skb->len == remaining)) ||
-        (metadata.frame_end && skb->len != remaining))
+    if (!hsan_gro_continuation_fits(skb->len, remaining, q->buffer_size,
+                                    metadata.frame_end))
         goto invalid;
     skb_put_data(q->rx_assembly, skb->data, skb->len);
     dev_kfree_skb_any(skb);
@@ -1637,6 +1723,16 @@ invalid:
     dev_kfree_skb_any(skb);
     hsan_rx_account(q, false, 0, true, false);
     return NULL;
+}
+
+/* Drop driver-private metadata before handing an admitted skb to NAPI. */
+static inline void hsan_rx_prepare_stack_skb(const struct hsan_v300 *p,
+                                             const struct hsan_v300_rx_queue *q,
+                                             struct sk_buff *skb)
+{
+    memset(skb->cb, 0, sizeof(skb->cb));
+    skb_record_rx_queue(skb, q->channel);
+    skb->protocol = eth_type_trans(skb, p->ndev);
 }
 
 static bool hsan_rx_flush_kick_batch(struct hsan_v300_rx_queue *q,
@@ -1746,9 +1842,7 @@ static bool hsan_rx_flush_kick_batch(struct hsan_v300_rx_queue *q,
             }
             hsan_gro_auto_account(q, skb);
             hsan_gro_auto_observe(q, skb);
-            memset(skb->cb, 0, sizeof(skb->cb));
-            skb_record_rx_queue(skb, q->channel);
-            skb->protocol = eth_type_trans(skb, p->ndev);
+            hsan_rx_prepare_stack_skb(p, q, skb);
             napi_gro_receive(napi, skb);
             hsan_rx_account(q, true, len, false, false);
         } else {
@@ -1996,9 +2090,9 @@ static int hsan_napi_poll(struct napi_struct *napi, int budget)
                     p->rx_cpu_sync_blocks++;
             }
             spin_unlock_irqrestore(&p->tx_lock, flags);
-            /* No frame reaches GRO until its descriptor's low16
-             * producer kick succeeds. Even dropped/short/ENOMEM frames
-             * consume a ring slot and count against the NAPI budget.
+            /* Charge work after the first RX probe; a later STOP or
+             * recheck failure may leave rx_cons unchanged. This counts
+             * neither slot consumption nor delivery; GRO needs a kick.
              */
             work_done++;
             if (!may_rearm) {
@@ -2575,6 +2669,48 @@ static void hsan_watchdog(struct work_struct *w)
 		mod_delayed_work(system_wq, &p->watchdog, msecs_to_jiffies(20));
 }
 
+#ifdef HSAN_INTERNAL_TX_DRYRUN
+/* Detached test object only; no flag setter, export or runtime reader.
+ * Select the first complete allocation of this one module instance.
+ * A different serial is out of scope even if the netdev object survived.
+ */
+static noinline void hsan_internal_tx0_observe_locked(struct hsan_v300 *p, bool matched)
+{
+    u8 i;
+
+    lockdep_assert_held(&p->tx_lock);
+    if (p->alloc_observation_serial != 1)
+        return;
+    i = p->internal_tx0_used;
+    if (i >= ARRAY_SIZE(p->internal_tx0_records)) {
+        p->internal_tx0_lost = true;
+        return;
+    }
+    p->internal_tx0_records[i].producer = p->tx_prod;
+    p->internal_tx0_records[i].intended_slot = p->last_tx_published_wptr;
+    p->internal_tx0_records[i].cpu_compare_match = matched;
+    p->internal_tx0_used++;
+}
+#endif
+/* Fill only the caller's private CPU buffer. The caller owns all cleanup
+ * and DMA mapping, including after checksum or copy failure.
+ */
+static bool hsan_tx_fill_bounce(struct sk_buff *skb, u8 *cpu, unsigned int len,
+                                bool *nonlinear)
+{
+    if (skb->ip_summed == CHECKSUM_PARTIAL && skb_checksum_help(skb))
+        return false;
+
+    *nonlinear = skb_is_nonlinear(skb);
+    if (skb_copy_bits(skb, 0, cpu, skb->len))
+        return false;
+    if (skb->len < len)
+        memset(cpu + skb->len, 0, len - skb->len);
+
+    return true;
+}
+
+#line 2578
 static netdev_tx_t hsan_start_xmit(struct sk_buff *skb,
 				  struct net_device *ndev)
 {
@@ -2679,17 +2815,10 @@ static netdev_tx_t hsan_start_xmit(struct sk_buff *skb,
         spin_unlock_irqrestore(&p->tx_lock, flags);
         goto drop;
     }
-    if (skb->ip_summed == CHECKSUM_PARTIAL && skb_checksum_help(skb)) {
+    if (!hsan_tx_fill_bounce(skb, cpu, len, &nonlinear)) {
         kfree(cpu);
         goto drop;
     }
-    nonlinear = skb_is_nonlinear(skb);
-	if (skb_copy_bits(skb, 0, cpu, skb->len)) {
-		kfree(cpu);
-		goto drop;
-	}
-	if (skb->len < len)
-		memset(cpu + skb->len, 0, len - skb->len);
 	dma = dma_map_single(p->dev, cpu, len, DMA_TO_DEVICE);
 	if (dma_mapping_error(p->dev, dma)) {
 		kfree(cpu);
@@ -2801,8 +2930,16 @@ static netdev_tx_t hsan_start_xmit(struct sk_buff *skb,
             hsan_quarantine_datapath_locked(p,
                 HSAN_DMA_FAULT_TX_WPTR_READBACK,
                 "TX WPTR CPU-visible readback differs after publication");
+#ifdef HSAN_INTERNAL_TX_DRYRUN
+            hsan_internal_tx0_observe_locked(p, false);
+#endif
+#line 2804
         } else {
             hsan_lsw_fam_publish_end(&pub);
+#ifdef HSAN_INTERNAL_TX_DRYRUN
+            hsan_internal_tx0_observe_locked(p, true);
+#endif
+#line 2806
         }
     }
 	if ((u16)(p->tx_prod - p->tx_cons) >= p->tx_count - 1)
@@ -2820,12 +2957,40 @@ drop:
 	return NETDEV_TX_OK;
 }
 
+#ifdef HSAN_INTERNAL_TX_DRYRUN
+/* Only the completed cold allocation edge binds an observation; do not
+ * call for an idempotent initialized return or retained resume.
+ */
+static void hsan_bind_alloc_observation(struct hsan_v300 *p)
+{
+    unsigned long flags;
+    s64 last;
+
+    spin_lock_irqsave(&p->tx_lock, flags);
+    last = atomic64_fetch_add_unless(&hsan_pie_alloc_observation_last, 1,
+                                    S64_MAX);
+    p->alloc_observation_serial = last == S64_MAX ? 0 : (u64)last + 1;
+    spin_unlock_irqrestore(&p->tx_lock, flags);
+}
+
+#endif
+#line 2823
 static void hsan_free_unstarted(struct hsan_v300 *p)
 {
+#ifdef HSAN_INTERNAL_TX_DRYRUN
+    unsigned long flags;
+#endif
+#line 2825
     unsigned int ch, i;
 
     if (WARN_ON_ONCE(p->dma_ever_started))
         return;
+#ifdef HSAN_INTERNAL_TX_DRYRUN
+    spin_lock_irqsave(&p->tx_lock, flags);
+    p->alloc_observation_serial = 0;
+    spin_unlock_irqrestore(&p->tx_lock, flags);
+#endif
+#line 2829
     for (ch = 0; ch < p->rx_channels; ch++) {
         struct hsan_v300_rx_queue *q = &p->rxq[ch];
 
@@ -2906,6 +3071,10 @@ static int hsan_alloc_queues(struct hsan_v300 *p)
         }
     }
     p->initialized = true;
+#ifdef HSAN_INTERNAL_TX_DRYRUN
+    hsan_bind_alloc_observation(p);
+#endif
+#line 2909
     return 0;
 err:
     hsan_free_unstarted(p);
@@ -4165,10 +4334,28 @@ static void hsan_record_stop_pointers(struct hsan_v300 *p)
         p->stop_tx_dma_retained += !!p->tx[i].buffer;
     for (ch = 0; ch < p->rx_channels; ch++) {
         struct hsan_v300_rx_queue *q = &p->rxq[ch];
+#ifdef HSAN_RX_STOP_SW_DIAG
+        u32 retained_before = p->stop_rx_dma_retained;
+#endif
+#line 4168
 
         p->stop_sw_rx_posted += (u16)(q->rx_prod - q->rx_cons);
         for (i = 0; i < q->rx_count; i++)
             p->stop_rx_dma_retained += !!q->rx[i].buffer;
+#ifdef HSAN_RX_STOP_SW_DIAG
+        if (p->rx_stop_sw_diag.state == HSAN_RX_STOP_SW_COLLECTING) {
+            struct hsan_rx_stop_sw_diag *diag = &p->rx_stop_sw_diag;
+            struct hsan_rx_stop_sw_row *row = &diag->rows[ch];
+
+            /* Same locked software scan; no additional buffer reads. */
+            row->ring_count = q->rx_count;
+            row->cons = q->rx_cons;
+            row->prod = q->rx_prod;
+            row->backings_retained = p->stop_rx_dma_retained - retained_before;
+            diag->sampled_mask |= BIT(ch);
+        }
+#endif
+#line 4172
     }
     spin_unlock_irqrestore(&p->tx_lock, flags);
     /* The software has stopped publishing descriptors; hardware may
@@ -4333,6 +4520,18 @@ static int hsan_stop(struct net_device *ndev)
     p->dma_lifecycle.operation_begin_ns = ktime_get_ns();
     p->dma_lifecycle.operation_end_ns = 0;
     p->dma_lifecycle.pause_attempts++;
+#ifdef HSAN_RX_STOP_SW_DIAG
+    memset(&p->rx_stop_sw_diag, 0, sizeof(p->rx_stop_sw_diag));
+    p->rx_stop_sw_diag.attempt = p->dma_lifecycle.pause_attempts;
+    if (p->rx_stop_sw_diag.attempt && p->rx_channels &&
+        p->rx_channels <= HSAN_OEM_RX_CHANNELS) {
+        p->rx_stop_sw_diag.configured_mask = GENMASK(p->rx_channels - 1, 0);
+        p->rx_stop_sw_diag.state = HSAN_RX_STOP_SW_COLLECTING;
+    } else {
+        p->rx_stop_sw_diag.state = HSAN_RX_STOP_SW_UNAVAILABLE;
+    }
+#endif
+#line 4336
     hsan_dma_phase_locked(p, HSAN_DMA_STOPPING, 0);
     WRITE_ONCE(p->soft_paused, false);
     WRITE_ONCE(p->active, false);
@@ -4447,6 +4646,21 @@ static int hsan_stop(struct net_device *ndev)
             HSAN_DMA_ERROR_UNPUBLISHED : HSAN_DMA_UNPUBLISHED,
             test_bit(HSAN_FAULT_DATAPATH, &p->fault_flags) ? -EIO : 0);
     }
+#ifdef HSAN_RX_STOP_SW_DIAG
+    if (p->rx_stop_sw_diag.state == HSAN_RX_STOP_SW_COLLECTING) {
+        struct hsan_rx_stop_sw_diag *diag = &p->rx_stop_sw_diag;
+
+        /* Commit a software scan, regardless of the stop's outcome. */
+        if (diag->attempt == p->dma_lifecycle.pause_attempts &&
+            diag->configured_mask == diag->sampled_mask) {
+            diag->completed_sequence = p->dma_lifecycle.sequence;
+            diag->state = HSAN_RX_STOP_SW_CACHED;
+        } else {
+            diag->state = HSAN_RX_STOP_SW_UNAVAILABLE;
+        }
+    }
+#endif
+#line 4450
     spin_unlock_irqrestore(&p->tx_lock, flags);
     dev_warn(p->dev,
         "PIE STOP CPU: FAM fence=%d IRQ handlers synchronized=%d RX masks=%#x RX-global-off=%d RX pending=%#x; hardware DMA drain unverified, all mappings retained\n",
@@ -6322,6 +6536,20 @@ static void hsan_get_strings(struct net_device *ndev, u32 stringset,
                sizeof(hsan_ethtool_stat_names));
 }
 
+/* Export only cached ordinary RX/IRQ fields with the caller's lock held. */
+static inline void
+hsan_rx_export_ordinary_counters(const struct hsan_v300_rx_queue *q, u64 *data)
+{
+    data[0] = q->packets;
+    data[1] = q->bytes;
+    data[2] = q->dropped;
+    data[3] = q->errors;
+    data[4] = q->irq > 0 ? q->irq : 0;
+    data[5] = q->irq_ok;
+    data[6] = q->irq_events;
+    data[7] = q->polls;
+}
+
 static void hsan_get_ethtool_stats(struct net_device *ndev,
                                   struct ethtool_stats *stats, u64 *data)
 {
@@ -6447,14 +6675,7 @@ static void hsan_get_ethtool_stats(struct net_device *ndev,
         data[base + 1] = q->rx_prod;
         data[base + 2] = (u16)(q->rx_prod - q->rx_cons);
         data[base + 3] = q->rx_count;
-        data[base + 4] = q->packets;
-        data[base + 5] = q->bytes;
-        data[base + 6] = q->dropped;
-        data[base + 7] = q->errors;
-        data[base + 8] = q->irq > 0 ? q->irq : 0;
-        data[base + 9] = q->irq_ok;
-        data[base + 10] = q->irq_events;
-        data[base + 11] = q->polls;
+        hsan_rx_export_ordinary_counters(q, data + base + 4);
         data[base + 14] = q->stop_hw_rptr_after;
         data[base + 15] = q->stop_hw_wptr_after;
         /* Appended fields retain prior indices and share this SW snapshot. */
@@ -6975,6 +7196,23 @@ static int hsan_collect_rx_irqs(struct platform_device *pdev, bool use_irqs,
     return 0;
 }
 
+/* Initialize validated queue software configuration before NAPI registration. */
+static void hsan_init_rx_queue_config(struct hsan_v300_rx_queue *q,
+                                      struct hsan_v300 *p, unsigned int ch,
+                                      const u32 rx[2 * HSAN_NET_RX_CHANNELS],
+                                      const int irqs[HSAN_NET_RX_CHANNELS])
+{
+    bool ordinary = ch < HSAN_NET_RX_CHANNELS;
+
+    q->parent = p;
+    q->channel = ch;
+    q->ring_order = ordinary ? HSAN_NET_RX_ORDER : 6;
+    q->buffer_size = ordinary ? rx[2 * ch + 1] : 15360;
+    q->rx_count = BIT(q->ring_order);
+    q->rx_mask = q->rx_count - 1;
+    q->irq = irqs[ordinary ? ch : HSAN_OEM_RX_CHANNELS - 1 - ch];
+}
+
 static int hsan_probe(struct platform_device *pdev)
 {
     struct device *dev = &pdev->dev;
@@ -7090,14 +7328,7 @@ static int hsan_probe(struct platform_device *pdev)
     for (ch = 0; ch < p->rx_channels; ch++) {
         struct hsan_v300_rx_queue *q = &p->rxq[ch];
 
-        q->parent = p;
-        q->channel = ch;
-        q->ring_order = ch < HSAN_NET_RX_CHANNELS ? HSAN_NET_RX_ORDER : 6;
-        q->buffer_size = ch < HSAN_NET_RX_CHANNELS ? rx[2 * ch + 1] : 15360;
-        q->rx_count = BIT(q->ring_order);
-        q->rx_mask = q->rx_count - 1;
-        q->irq = irqs[ch < HSAN_NET_RX_CHANNELS ? ch :
-                          HSAN_OEM_RX_CHANNELS - 1 - ch];
+        hsan_init_rx_queue_config(q, p, ch, rx, irqs);
         netif_napi_add(ndev, &q->napi, hsan_napi_poll);
         added_napi++;
     }
@@ -7235,6 +7466,11 @@ static void hsan_remove(struct platform_device *pdev)
     else
         dev_warn(p->dev, "retaining all hardware-visible DMA memory until qualified reset\n");
     spin_lock_irqsave(&p->tx_lock, flags);
+#ifdef HSAN_INTERNAL_TX_DRYRUN
+    /* Removal retires the CPU association, not a retained DMA mapping. */
+    p->alloc_observation_serial = 0;
+#endif
+#line 7238
     p->dma_lifecycle.operation_end_ns = ktime_get_ns();
     hsan_dma_phase_locked(p, p->dma_ever_started ? HSAN_DMA_REMOVED_RETAINED :
                                                     HSAN_DMA_UNPUBLISHED, 0);
@@ -7427,10 +7663,79 @@ static ssize_t foreign_tx_state_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(foreign_tx_state);
 
+#ifdef HSAN_RX_STOP_SW_DIAG
+static const char *hsan_rx_stop_sw_state_name(enum hsan_rx_stop_sw_state state)
+{
+    switch (state) {
+    case HSAN_RX_STOP_SW_NONE:
+        return "none";
+    case HSAN_RX_STOP_SW_COLLECTING:
+        return "collecting";
+    case HSAN_RX_STOP_SW_CACHED:
+        return "cached";
+    case HSAN_RX_STOP_SW_STALE:
+        return "stale";
+    case HSAN_RX_STOP_SW_UNAVAILABLE:
+    default:
+        return "unavailable";
+    }
+}
+
+static ssize_t rx_stop_diag_show(struct device *dev,
+                                 struct device_attribute *attr, char *buf)
+{
+    struct net_device *ndev = dev_get_drvdata(dev);
+    struct hsan_rx_stop_sw_diag diag;
+    struct hsan_v300 *p;
+    unsigned long flags;
+    unsigned int ch;
+    ssize_t len;
+
+    /* 128 bytes allow for the maximum-width integers on each line. */
+    static_assert(128 * (1 + HSAN_OEM_RX_CHANNELS) < PAGE_SIZE);
+    if (!ndev)
+        return -ENODATA;
+    p = netdev_priv(ndev);
+    spin_lock_irqsave(&p->tx_lock, flags);
+    diag = p->rx_stop_sw_diag;
+    if (diag.state == HSAN_RX_STOP_SW_CACHED &&
+        diag.completed_sequence != p->dma_lifecycle.sequence)
+        diag.state = HSAN_RX_STOP_SW_STALE;
+    spin_unlock_irqrestore(&p->tx_lock, flags);
+
+    len = sysfs_emit(buf,
+        "v=1 scope=last_stop_this_netdev state=%s attempt=%llu configured=%#x sampled=%#x\n",
+        hsan_rx_stop_sw_state_name(diag.state),
+        (unsigned long long)diag.attempt, diag.configured_mask,
+        diag.sampled_mask);
+    if (diag.state != HSAN_RX_STOP_SW_CACHED)
+        return len;
+
+    for (ch = 0; ch < HSAN_OEM_RX_CHANNELS; ch++) {
+        const struct hsan_rx_stop_sw_row *row = &diag.rows[ch];
+
+        if (!(diag.sampled_mask & BIT(ch)))
+            continue;
+        len += sysfs_emit_at(buf, len,
+            "rx%u ring=%u cons=%u prod=%u sw_posted=%u backings_retained=%u\n",
+            ch, row->ring_count, (unsigned int)row->cons,
+            (unsigned int)row->prod, (unsigned int)(u16)(row->prod - row->cons),
+            row->backings_retained);
+    }
+    return len;
+}
+static DEVICE_ATTR_RO(rx_stop_diag);
+
+#endif
+#line 7430
 static struct attribute *hsan_rx_attrs[] = {
     &dev_attr_gro_auto_state.attr,
     &dev_attr_rx_queue_packets.attr,
     &dev_attr_dma_lifecycle.attr,
+#ifdef HSAN_RX_STOP_SW_DIAG
+    &dev_attr_rx_stop_diag.attr,
+#endif
+#line 7434
     &dev_attr_foreign_tx_state.attr,
     NULL,
 };

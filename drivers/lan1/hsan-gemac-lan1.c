@@ -448,6 +448,32 @@ unlock:
 }
 EXPORT_SYMBOL_GPL(hsan_gemac_lan1_get_phy);
 
+/*
+ * Verify the resolved PHY state again after releasing the MAC owner lock.
+ * A successful register readback alone does not settle PHY state or lifetime.
+ */
+static int hsan_gemac_lan1_verify_programmed_link(
+	const struct hsan_gemac_link_snapshot *expected, u64 generation)
+{
+	struct hsan_gemac_link_snapshot verify;
+	u64 verified_generation;
+	int ret;
+
+	ret = hsan_gemac_lan1_link_sample(&verify, &verified_generation);
+	if (ret)
+		return ret;
+	if (verified_generation != generation)
+		return -ENODEV;
+	if (!verify.link_up || !verify.resolved ||
+	    verify.speed_mbps != expected->speed_mbps ||
+	    verify.full_duplex != expected->full_duplex ||
+	    verify.rx_pause != expected->rx_pause ||
+	    verify.tx_pause != expected->tx_pause)
+		return -EAGAIN;
+
+	return 0;
+}
+
 /* OEM hi_kmac.ko hi_mac_hw_config (.text+0x258): the indirect
  * register hooks write +0x18=1, +0x14=(speed code | duplex<<2),
  * +0x18=0, +0x1c=1 and +0x40=(old & ~(BIT24 | 0xff00)) | BIT24.
@@ -458,12 +484,92 @@ EXPORT_SYMBOL_GPL(hsan_gemac_lan1_get_phy);
  * sequence under the MAC owner lock without resetting PIE or changing
  * DMA mappings. Unexpected register drift still requires a board reset.
  */
+struct hsan_gemac_link_image {
+    u32 mode;
+    u32 reg40;
+    u32 config;
+};
+
+static u32 hsan_gemac_lan1_mode_bits(u32 speed, bool full)
+{
+    return (speed == 1000 ? 2U : (speed == 100 ? 1U : 0U)) |
+           (full ? BIT(2) : 0U);
+}
+
+static u32 hsan_gemac_lan1_pause_bits(bool rx, bool tx)
+{
+    return (rx ? BIT(29) : 0U) | (tx ? BIT(28) : 0U);
+}
+
+/* The historical short-circuit order determines which registers are read. */
+static bool hsan_gemac_lan1_previous_mode_valid(struct hsan_mac_lan1 *mac,
+                                                u32 config)
+{
+    u32 mode = hsan_gemac_lan1_mode_bits(mac->link_speed_mbps,
+                                       mac->link_full_duplex);
+    u32 pause = hsan_gemac_lan1_pause_bits(mac->link_rx_pause, mac->link_tx_pause);
+
+    return readl(mac->regs + 0x14) == mode &&
+           (config & HSAN_MAC_PAUSE_MASK) == pause &&
+           (readl(mac->regs + 0x40) & (BIT(24) | GENMASK(15, 8))) == BIT(24) &&
+           readl(mac->regs + 0x48) == 0;
+}
+
+static struct hsan_gemac_link_image hsan_gemac_lan1_prepare_image(
+    const struct hsan_gemac_link_snapshot *link, u32 reg40, u32 config)
+{
+    return (struct hsan_gemac_link_image) {
+        .mode = hsan_gemac_lan1_mode_bits(link->speed_mbps, link->full_duplex),
+        .reg40 = (reg40 & ~(BIT(24) | GENMASK(15, 8))) | BIT(24),
+        .config = (config & ~HSAN_MAC_PAUSE_MASK) |
+                  hsan_gemac_lan1_pause_bits(link->rx_pause, link->tx_pause),
+    };
+}
+
+/* Caller owns the MAC lock, MMIO guard and irreversible-attempt latch. */
+static bool hsan_gemac_lan1_write_image(struct hsan_mac_lan1 *mac,
+                                      const struct hsan_gemac_link_image *image,
+                                      u32 *check)
+{
+    writel(1, mac->regs + 0x18);
+    writel(image->mode, mac->regs + 0x14);
+    writel(0, mac->regs + 0x18);
+    writel(1, mac->regs + 0x1c);
+    writel(image->reg40, mac->regs + 0x40);
+    /* OEM link_up clears silent before programming pause. */
+    writel(0, mac->regs + 0x48);
+    writel(image->config, mac->regs + HSAN_MAC_CONFIG_REG);
+    *check = readl(mac->regs + HSAN_MAC_CONFIG_REG);
+
+    /* +0x18/+0x1c are strobes, not qualified persistent readback fields. */
+    return readl(mac->regs + 0x48) == 0 &&
+           readl(mac->regs + 0x14) == image->mode &&
+           (readl(mac->regs + 0x40) & (BIT(24) | GENMASK(15, 8))) ==
+           (image->reg40 & (BIT(24) | GENMASK(15, 8))) &&
+           (*check & (HSAN_MAC_MTU_MASK | HSAN_MAC_PAUSE_MASK)) ==
+           (image->config & (HSAN_MAC_MTU_MASK | HSAN_MAC_PAUSE_MASK));
+}
+
+static void hsan_gemac_lan1_record_link(struct hsan_mac_lan1 *mac,
+                                       const struct hsan_gemac_link_snapshot *link)
+{
+    mac->link_speed_mbps = link->speed_mbps;
+    mac->link_full_duplex = link->full_duplex;
+    mac->link_rx_pause = link->rx_pause;
+    mac->link_tx_pause = link->tx_pause;
+    /* Publish readback-qualified mode under the lock, not PHY carrier. */
+    mac->link_hw_uncertain = false;
+    mac->link_programmed = true;
+}
+
 static int hsan_gemac_lan1_program_link_control_locked(void)
 {
     struct hsan_lsw_control_mmio_guard mmio;
     struct hsan_gemac_link_snapshot link;
     struct hsan_mac_lan1 *mac;
-    u32 reg40, reg100, mode, check, expected40, silent_before;
+    struct hsan_gemac_link_image image;
+    u32 reg40, reg100, check, silent_before;
+    bool matched;
     u64 generation;
     int ret;
 
@@ -506,16 +612,7 @@ static int hsan_gemac_lan1_program_link_control_locked(void)
         goto out;
     }
     if (mac->link_programmed) {
-        u32 old_mode = (mac->link_speed_mbps == 1000 ? 2U :
-                       (mac->link_speed_mbps == 100 ? 1U : 0U)) |
-                      (mac->link_full_duplex ? BIT(2) : 0U);
-        u32 old_pause = (mac->link_rx_pause ? BIT(29) : 0U) |
-                       (mac->link_tx_pause ? BIT(28) : 0U);
-
-        if (readl(mac->regs + 0x14) != old_mode ||
-            (reg100 & HSAN_MAC_PAUSE_MASK) != old_pause ||
-            (readl(mac->regs + 0x40) & (BIT(24) | GENMASK(15, 8))) != BIT(24) ||
-            readl(mac->regs + 0x48) != 0) {
+        if (!hsan_gemac_lan1_previous_mode_valid(mac, reg100)) {
             mac->link_hw_uncertain = true;
             mac->link_register_drift_latched = true;
             ret = -EUCLEAN;
@@ -531,10 +628,7 @@ static int hsan_gemac_lan1_program_link_control_locked(void)
     }
     reg40 = readl(mac->regs + 0x40);
     silent_before = readl(mac->regs + 0x48);
-    mode = (link.speed_mbps == 1000 ? 2U :
-           (link.speed_mbps == 100 ? 1U : 0U));
-    if (link.full_duplex)
-        mode |= BIT(2);
+    image = hsan_gemac_lan1_prepare_image(&link, reg40, reg100);
     /* Latch BEFORE first irreversible write, including any failed
      * MMIO readback; do not auto-replay across a failed probe.
      */
@@ -544,79 +638,25 @@ static int hsan_gemac_lan1_program_link_control_locked(void)
     mac->link_program_attempted = true;
     mac->link_hw_uncertain = true;
     hsan_mac_pin_hw_lifetime();
-    writel(1, mac->regs + 0x18);
-    writel(mode, mac->regs + 0x14);
-    writel(0, mac->regs + 0x18);
-    writel(1, mac->regs + 0x1c);
-    expected40 = (reg40 & ~(BIT(24) | GENMASK(15, 8))) | BIT(24);
-    writel(expected40, mac->regs + 0x40);
-    /* OEM hi_mac_link_up @0x44ec calls ops+0x44 with silent=0.
-     * hi_mac_set_silent @0x54 masks its bool and performs a full write
-     * through hi_reg_hw_write to +0x48. This precedes pause setup and
-     * is not equivalent to speed/duplex configuration alone.
-     */
-    writel(0, mac->regs + 0x48);
-    reg100 &= ~HSAN_MAC_PAUSE_MASK;
-    if (link.rx_pause)
-        reg100 |= BIT(29);
-    if (link.tx_pause)
-        reg100 |= BIT(28);
-    writel(reg100, mac->regs + HSAN_MAC_CONFIG_REG);
-    check = readl(mac->regs + HSAN_MAC_CONFIG_REG);
-    /* +0x18 and +0x1c are command/strobe registers in the OEM
-     * write sequence; their steady-state readback is unqualified.
-     * Only verify the independently established persistent fields.
-     */
-    if (readl(mac->regs + 0x48) != 0 ||
-        readl(mac->regs + 0x14) != mode ||
-        (readl(mac->regs + 0x40) & (BIT(24) | GENMASK(15, 8))) !=
-        (expected40 & (BIT(24) | GENMASK(15, 8))) ||
-        (check & (HSAN_MAC_MTU_MASK | HSAN_MAC_PAUSE_MASK)) !=
-        (reg100 & (HSAN_MAC_MTU_MASK | HSAN_MAC_PAUSE_MASK))) {
-        hsan_lsw_control_mmio_end(&mmio);
+    matched = hsan_gemac_lan1_write_image(mac, &image, &check);
+    hsan_lsw_control_mmio_end(&mmio);
+    if (!matched) {
         dev_err(mac->dev, "OEM GEMAC MAC configuration readback mismatch (%08x/%08x), retry forbidden\n",
-                check, reg100);
+                check, image.config);
         ret = -EUCLEAN;
         goto out;
     }
-    hsan_lsw_control_mmio_end(&mmio);
     dev_info(mac->dev, "OEM GEMAC link-up silent register: before=%#x after=%#x\n",
              silent_before, readl(mac->regs + 0x48));
-    mac->link_speed_mbps = link.speed_mbps;
-    mac->link_full_duplex = link.full_duplex;
-    mac->link_rx_pause = link.rx_pause;
-    mac->link_tx_pause = link.tx_pause;
-    /* Register readback establishes the programmed mode. PHY resolution
-     * can change independently; the netdev keeps carrier off until its
-     * PHYLIB and Clause-22 observations agree with this image.
-     * Publish under the owner lock so readers never see a partial update.
-     */
-    mac->link_hw_uncertain = false;
-    mac->link_programmed = true;
+    hsan_gemac_lan1_record_link(mac, &link);
     dev_info(mac->dev, "OEM GEMAC link configured: %uMbps %s-duplex, pause RX=%d TX=%d\n",
              link.speed_mbps, link.full_duplex ? "full" : "half",
              link.rx_pause, link.tx_pause);
     ret = 0;
 out:
     mutex_unlock(&hsan_mac_owner_lock);
-    if (!ret) {
-        struct hsan_gemac_link_snapshot verify;
-        u64 verified_generation;
-        int sampled = hsan_gemac_lan1_link_sample(&verify, &verified_generation);
-
-        if (sampled)
-            return sampled;
-        if (verified_generation != generation)
-            return -ENODEV;
-        if (!verify.link_up || !verify.resolved ||
-            verify.speed_mbps != link.speed_mbps ||
-            verify.full_duplex != link.full_duplex ||
-            verify.rx_pause != link.rx_pause ||
-            verify.tx_pause != link.tx_pause)
-            return -EAGAIN;
-
-
-    }
+    if (!ret)
+        return hsan_gemac_lan1_verify_programmed_link(&link, generation);
     return ret;
 }
 

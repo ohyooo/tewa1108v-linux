@@ -430,6 +430,18 @@ static struct hsan_dp_state *hsan_dp_owner;
  */
 static struct hsan_fam_init_record hsan_dp_fam_arm_history;
 
+/* One QID projection for the two diagnostic layouts. Callers bound index
+ * by HSAN_DP_DIAG_QUEUE_COUNT / HSAN_DP_QUEUE_DIAG_COUNT first.
+ */
+static u16 hsan_dp_diag_qid(unsigned int index)
+{
+    if (index < 8U)
+        return (u16)(81U + index);
+    if (index < 56U)
+        return (u16)(129U + (index - 8U));
+    return (u16)(33U + (index - 56U));
+}
+
 /* Exact queue ranges recovered from the active OEM port10 and CPU rows.
  * Sleeping context only: the existing EQM API serializes shared staging,
  * checks each command, and poisons the engine after an uncertain failure.
@@ -454,7 +466,7 @@ static int hsan_lsw_dp_queue_counters_control_locked(struct hsan_dp_queue_counte
         goto unlock;
     for (i = 0; i < HSAN_DP_DIAG_QUEUE_COUNT; i++) {
         u32 table80[3], table81[4];
-        u16 qid = i < 8 ? 81 + i : (i < 56 ? 129 + i - 8 : 33 + i - 56);
+        u16 qid = hsan_dp_diag_qid(i);
 
         if (hsan_lsw_dp_fam_cpu_fenced()) {
             ret = -ESHUTDOWN;
@@ -506,8 +518,7 @@ static int hsan_lsw_dp_queue_diag_control_locked(unsigned int index, struct hsan
 		return -EINVAL;
 	if (index >= HSAN_DP_QUEUE_DIAG_COUNT)
 		return -ERANGE;
-	sample.qid = index < 8U ? 81U + index :
-		     (index < 56U ? 129U + index - 8U : 33U + index - 56U);
+	sample.qid = hsan_dp_diag_qid(index);
 	mutex_lock(&hsan_dp_owner_lock);
 	state = hsan_dp_owner;
 	if (!state || !state->clocks_on || state->quarantined)
@@ -970,14 +981,30 @@ static int hsan_dp_plan_eqm_bootstrap(struct hsan_dp_eqm_write_plan *plan)
 #define HSAN_DP_EQM_QUEUE_FIRST_WORD 0x00070000U
 #define HSAN_DP_EQM_MAX_PROGRAM_ROWS 4096U
 
+/* Resolve a table35 row without constructing or publishing a command.
+ * Preflight needs only the bound; encoding also needs the 16-bit row.
+ */
+static int hsan_dp_resolve_eqm_queue_row(u32 qid, u32 offset, u16 *row)
+{
+    u32 index;
+
+    if (check_add_overflow(qid, offset, &index) || index > U16_MAX)
+        return -ERANGE;
+    if (row)
+        *row = (u16)index;
+    return 0;
+}
+
 static int hsan_dp_plan_per_port_queue(struct hsan_dp_eqm_write_plan *plan,
                                         u32 qid, u32 offset)
 {
     u32 image[8] = { HSAN_DP_EQM_QUEUE_FIRST_WORD };
-    u32 row;
+    u16 row;
+    int ret;
 
-    if (check_add_overflow(qid, offset, &row) || row > U16_MAX)
-        return -ERANGE;
+    ret = hsan_dp_resolve_eqm_queue_row(qid, offset, &row);
+    if (ret)
+        return ret;
     return hsan_dp_plan_eqm_write(plan, HSAN_DP_EQM_PER_PORT_TABLE,
                                   row, image, ARRAY_SIZE(image));
 }
@@ -1001,7 +1028,6 @@ static int hsan_dp_validate_queue_program(struct hsan_dp_state *state,
         return -ENODATA;
     for (i = 0; i < HSAN_DP_QUEUE_SLOTS; ++i) {
         const struct hsan_dp_queue_slot *e = &state->observed_queues[i];
-        struct hsan_dp_eqm_write_plan last;
         int ret;
 
         if (e->state != 1)
@@ -1009,7 +1035,7 @@ static int hsan_dp_validate_queue_program(struct hsan_dp_state *state,
         if (!e->count || e->qid > U16_MAX ||
             check_add_overflow(total, e->count, &total))
             return -ERANGE;
-        ret = hsan_dp_plan_per_port_queue(&last, e->qid, e->count - 1);
+        ret = hsan_dp_resolve_eqm_queue_row(e->qid, e->count - 1, NULL);
         if (ret)
             return ret;
     }
@@ -1352,8 +1378,12 @@ static int hsan_dp_program_queue_routing(struct platform_device *pdev,
 				goto failed;
 			if (!parent) {
 				ret = hsan_dp_eqm_disable_shaping(qid, entry->port);
-				if (ret)
+				if (ret) {
+					dev_err(&pdev->dev,
+						"EQM default shaping failed: port=%u qid=%u errno=%d\n",
+						entry->port, qid, ret);
 					goto failed;
+				}
 				shaping++;
 			}
 			ordinary++;

@@ -10,6 +10,23 @@
 #include "hsan-lsw-csr.h"
 #include "hsan-lsw-platform.h"
 
+/* Resolve each window independently in preflight and again at mapping.
+ * Do not retain a resource between the two passes.
+ */
+static struct resource *
+hsan_lsw_window_resource(struct platform_device *pdev,
+                         const struct hsan_lsw_window *window)
+{
+    struct resource *res;
+
+    res = platform_get_resource_byname(pdev, IORESOURCE_MEM, window->name);
+    if (!res || res->start != window->phys ||
+        resource_size(res) != window->bytes)
+        return ERR_PTR(-EINVAL);
+
+    return res;
+}
+
 /* Validate the whole OEM window set before mapping ANY registers.
  * Stage25 checked one window at a time, so a late malformed entry could
  * leave a partially registered bank set until the rollback path ran.
@@ -38,11 +55,11 @@ static int hsan_lsw_preflight_windows(struct platform_device *pdev,
             dev_err(&pdev->dev, "LSW logical bank %#x already owned\n", a->bank);
             return -EBUSY;
         }
-        res = platform_get_resource_byname(pdev, IORESOURCE_MEM, a->name);
-        if (!res || res->start != a->phys || resource_size(res) != a->bytes) {
+        res = hsan_lsw_window_resource(pdev, a);
+        if (IS_ERR(res)) {
             dev_err(&pdev->dev, "incorrect OEM LSW window %s bank=%#x\n",
                     a->name, a->bank);
-            return -EINVAL;
+            return PTR_ERR(res);
         }
         for (j = 0; j < i; ++j) {
             const struct hsan_lsw_window *b = &cfg->windows[j];
@@ -75,12 +92,11 @@ int hsan_lsw_map_windows(struct platform_device *pdev,
 		struct resource *res;
 		void __iomem *regs;
 
-		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, w->name);
-		if (!res || res->start != w->phys ||
-		    resource_size(res) != w->bytes) {
+		res = hsan_lsw_window_resource(pdev, w);
+		if (IS_ERR(res)) {
 			dev_err(dev, "bad/missing OEM LSW %s bank %#x\n",
 				w->name, w->bank);
-			ret = -EINVAL;
+			ret = PTR_ERR(res);
 			goto rollback;
 		}
 		regs = devm_ioremap_resource(dev, res);
